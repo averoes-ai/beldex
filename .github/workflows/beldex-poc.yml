@@ -1,0 +1,85 @@
+# Beldex PoC — mint balance hole at audit commit 51bdf70
+#
+# HOW TO ADD (do NOT push via git: the token used here has no `workflow`
+# scope, so pushing .github/workflows/* fails):
+#   1. Open https://github.com/averoes-ai/beldex in a browser.
+#   2. Switch to branch `poc-51bdf70`.
+#   3. Add file -> Create new file -> path `.github/workflows/beldex-poc.yml`
+#      -> paste this file -> Commit directly to poc-51bdf70.
+#   4. The push itself triggers this workflow (see `on.push` below).
+#      Or run it manually: Actions tab -> "Beldex PoC - mint balance" ->
+#      Run workflow -> branch poc-51bdf70.
+#
+# WHAT IT DOES
+#   Builds ONLY the `unit_tests` target from the audit commit 51bdf70
+#   (branch poc-51bdf70 in this fork, with the backported test file) and
+#   runs the two mint-balance tests. No daemon is built, nothing is run
+#   against mainnet or any public testnet, no wallet/seed is involved.
+#
+# EXPECTED RESULTS on 51bdf70 (the audit commit — bug present):
+#   - TokenSecurity.EmissionBalanceAcceptsMintThatCreatesNothing_51bdf70
+#     PASSES: a mint that spends 100, declares 100 new tokens and outputs
+#     only the 100 it spent PASSES the balance step. Supply counters rise
+#     by 100 while zero new tokens are created. This is the PoC.
+#   - TokenSecurity.EmissionBalanceCountsOnlyNewTokens FAILS (it encodes
+#     the fixed behaviour from upstream 0bc0e2cdb; that step is marked
+#     continue-on-error on purpose). It PASSES on a tree with fix 6a7f72281.
+#
+# COST: public repo -> GitHub Actions is free. One run is roughly 1-2 h of
+# runner time (Monero-fork build, -j2). Runner: 4 CPU / 16 GB RAM, so no
+# local RAM is touched (that is the whole point: the laptop/VM cannot
+# build this).
+name: Beldex PoC - mint balance (51bdf70)
+
+on:
+  push:
+    branches: [poc-51bdf70]
+  workflow_dispatch:
+
+jobs:
+  poc-unit-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Check out PoC branch (with submodules)
+        uses: actions/checkout@v4
+        with:
+          ref: poc-51bdf70
+          submodules: recursive
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          df -h
+
+      - name: Install build dependencies (per Beldex README; libreadline-dev, not libreadline6-dev, on 24.04)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libboost-all-dev libzmq3-dev libsodium-dev libunwind8-dev liblzma-dev libreadline-dev libpgm-dev libsqlite3-dev libcurl4-openssl-dev libhidapi-dev libusb-1.0-0-dev libprotobuf-dev protobuf-compiler
+
+      - name: Configure (Release, tests on, docs off)
+        # BUILD_TESTS defaults to OFF in this tree, so it must be enabled.
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DBUILD_DOCUMENTATION=OFF
+
+      - name: Build unit_tests only (NOT the daemon)
+        run: cmake --build build --target unit_tests -j2
+
+      - name: Locate test binary
+        run: |
+          UNIT_BIN=$(find build -name unit_tests -type f -executable | head -1)
+          echo "UNIT_BIN=$UNIT_BIN" >> "$GITHUB_ENV"
+          ls -la "$UNIT_BIN"
+
+      - name: "PoC test: old-style mint MUST PASS on 51bdf70 (this is the finding)"
+        run: '"$UNIT_BIN" --data-dir tests/data --gtest_filter=TokenSecurity.EmissionBalanceAcceptsMintThatCreatesNothing_51bdf70'
+
+      - name: "Upstream regression test: MUST FAIL on 51bdf70, PASSES after fix 6a7f72281"
+        continue-on-error: true
+        run: '"$UNIT_BIN" --data-dir tests/data --gtest_filter=TokenSecurity.EmissionBalanceCountsOnlyNewTokens'
+
+      - name: How to read the result
+        run: |
+          echo "If the PoC test passed and the regression test failed, the"
+          echo "51bdf70 tree is confirmed vulnerable to the mint-with-input"
+          echo "supply-accounting hole (candidate Medium). If the PoC test"
+          echo "failed instead, re-check the backport before reporting."
