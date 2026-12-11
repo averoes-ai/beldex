@@ -16,6 +16,8 @@
 #include "ringct/rctSigs.h"
 #include "ringct/rctOps.h"
 #include "ringct/bulletproofs_plus.h"
+#include "crypto/token_proofs.h"
+#include "device/device.hpp"
 #include "random_path.h"
 
 namespace {
@@ -137,6 +139,222 @@ protected:
       tx.token_proofs.emplace_back(proof);
     }
     return tx;
+  }
+  // BACKPORT from upstream commit 0bc0e2cdb ("test(token): cover the mint
+  // balance rule") onto the audit commit 51bdf70. Only the helper below
+  // and TEST_F TokenSecurity.EmissionBalanceCountsOnlyNewTokens are
+  // backported. The OTHER changes in 0bc0e2cdb are NOT backported: they
+  // encode post-fix behaviour (EmissionCannotUseBurnCommitmentExemption,
+  // TokenProofSetHasOneCanonicalEncoding layout check,
+  // MalformedPointsAreRejectedWithoutThrowing) or an unrelated fix
+  // (TokenWritersWorkRepeatedlyWithoutAWriteTxn).
+  // Expected results on 51bdf70: EmissionBalanceCountsOnlyNewTokens FAILS
+  // (it encodes the fixed behaviour); it PASSES on any tree with the fix
+  // 6a7f72281. The extra test EmissionBalanceAcceptsMintThatCreatesNothing
+  // below does the opposite: it PASSES on 51bdf70 (demonstrating the
+  // vulnerability directly) and MUST FAIL once the fix is applied.
+  // What rct::verTokenProofs needs besides the transaction.
+  struct emission
+  {
+    transaction tx;
+    rct::ctkeyM rings;
+    std::vector<rct::keyV> token_id_rings;
+  };
+  // A register (kind 0) or mint (kind 1) of `declared` tokens that creates the
+  // token outputs `outs` and, when input_amount > 0, also spends one token
+  // input of that amount. It carries everything rct::verTokenProofs reads up
+  // to and including the balance proof: the token input signature, the
+  // surjection proof, the balance proof and the token operation proofs. The
+  // proofs are built with the true openings, so the balance proof verifies
+  // exactly when outs == input_amount + declared. There is no token range
+  // proof: a tx that passes the balance step is refused at the next one (see
+  // passed_balance_step).
+  // BACKPORT-ONLY parameter: include_emission_in_balance (default true).
+  // With false, the balance proof is built the way the 51bdf70 builder
+  // built it: the declared emission commitment C is NOT part of the
+  // balance statement (P = pseudo_A - sum_out, openings without g/x),
+  // so it verifies exactly when outs == input_amount, whatever the
+  // declared amount is. Used by EmissionBalanceAcceptsMintThatCreatesNothing.
+  emission make_emission(size_t kind, uint64_t input_amount, uint64_t declared,
+                         const std::vector<uint64_t>& outs, bool with_balance_proof = true,
+                         const std::function<void(transaction&)>& mutate_before_proofs = {},
+                         bool include_emission_in_balance = true)
+  {
+    const auto add = [](rct::key& acc, const rct::key& v) { sc_add(acc.bytes, acc.bytes, v.bytes); };
+    const auto sub = [](rct::key& acc, const rct::key& v) { sc_sub(acc.bytes, acc.bytes, v.bytes); };
+    const auto times = [](const rct::key& a, uint64_t n) {
+      rct::key r;
+      sc_mul(r.bytes, a.bytes, rct::d2h(n).bytes);
+      return r;
+    };
+    // token id + blind*X: how an output or input hides which token it holds.
+    const auto blinded = [](const rct::key& token, const rct::key& blind) {
+      return rct::addKeys(token, rct::scalarmultX(blind));
+    };
+
+    emission e;
+    auto& tx = e.tx;
+    tx.version = txversion::v4_tx_types;
+    tx.type = types[kind];
+    auto op = registration;
+    op.operation_type = operations[kind];
+    if (kind == 0)
+    {
+      op.descriptor.ticker = "NEW";
+      op.descriptor.current_supply = declared;
+    }
+    else
+    {
+      op.token_id = id;
+      op.fields = token_field_token_id | token_field_amount;
+      op.amount = declared;
+    }
+    const rct::key tid = rct::tid2rct(get_or_calculate_token_id(op));
+
+    // Openings of the balance statement over G and X.
+    rct::key mask_delta = rct::zero(), secret_x = rct::zero();
+
+    // The token input, with a ring of one.
+    rct::key spend, amount_diff, token_diff, pseudo_A = rct::identity(), pseudo_T = rct::identity();
+    if (input_amount > 0)
+    {
+      spend = rct::skGen();
+      amount_diff = rct::skGen();
+      token_diff = rct::skGen();
+      const rct::key in_blind = rct::skGen(), in_mask = rct::skGen();
+      const rct::key P = rct::scalarmultBase(spend);
+      const rct::key T = blinded(tid, in_blind);
+      const rct::key A = rct::commitToken(in_mask, T, input_amount);
+      rct::subKeys(pseudo_A, A, rct::scalarmultBase(amount_diff));
+      rct::subKeys(pseudo_T, T, rct::scalarmultX(token_diff));
+
+      txin_zy_input in{};
+      in.key_offsets = {0};
+      crypto::generate_key_image(rct::rct2pk(P), rct::rct2sk(spend), in.k_image);
+      tx.vin.emplace_back(in);
+      e.rings = {{rct::ctkey{P, A}}};
+      e.token_id_rings = {{T}};
+
+      add(mask_delta, in_mask);
+      sub(mask_delta, amount_diff);
+      add(secret_x, times(in_blind, input_amount));
+    }
+
+    // The token outputs.
+    rct::keyV out_blinds;
+    rct::key sum_out = rct::identity();
+    for (const uint64_t amount : outs)
+    {
+      const rct::key blind = rct::skGen(), out_mask = rct::skGen();
+      const rct::key T = blinded(tid, blind);
+      tx_out_zyphora out{};
+      out.stealth_address = rct::rct2pk(rct::pkGen());
+      out.blinded_token_id = rct::rct2tid(T);
+      out.amount_commitment = rct::rct2pk(rct::commitToken(out_mask, T, amount));
+      tx.vout.push_back(tx_out{0, out});
+      out_blinds.push_back(blind);
+      rct::addKeys(sum_out, sum_out, rct::pk2rct(out.amount_commitment));
+
+      sub(mask_delta, out_mask);
+      sub(secret_x, times(blind, amount));
+    }
+
+    // The declared amount: C = declared*token_id + g*G + x*X.
+    const rct::key g = rct::skGen(), x = rct::skGen();
+    const rct::key C_blinding = rct::addKeys(rct::scalarmultBase(g), rct::scalarmultX(x));
+    const rct::key C = rct::addKeys(rct::scalarmultKey(tid, rct::d2h(declared)), C_blinding);
+    op.fields |= token_field_amount_commitment;
+    op.amount_commitment = rct::rct2pk(C);
+    if (include_emission_in_balance)
+    {
+      add(mask_delta, g);
+      add(secret_x, x);
+    }
+
+    if (!add_token_descriptor_operation_to_tx_extra(tx.extra, op))
+      throw std::runtime_error("Cannot encode test operation");
+    tx.output_unlock_times.resize(tx.vout.size());
+    // Enough of the native signature for the proof message to be computed.
+    tx.rct_signatures.type = rct::RCTType::CLSAG;
+    tx.rct_signatures.mixRing.assign(1, rct::ctkeyV(1));
+    if (mutate_before_proofs)
+      mutate_before_proofs(tx);
+
+    crypto::hash prefix;
+    get_transaction_prefix_hash(tx, prefix);
+    const rct::key proof_message = rct::get_hf22_token_proof_message(tx, e.rings, hw::get_device("default"));
+
+    // Surjection proof: every output holds the minted token (last ring member).
+    {
+      rct::keyV ring;
+      if (input_amount > 0)
+        ring.push_back(pseudo_T);
+      ring.push_back(tid);
+      rct::zy_token_surjection_proof surjection{};
+      for (size_t j = 0; j < tx.vout.size(); ++j)
+      {
+        const auto& out = std::get<tx_out_zyphora>(tx.vout[j].target);
+        crypto::BGE_proof_s bge{};
+        if (!crypto::generate_BGE_proof(proof_message, ring, rct::tid2rct(out.blinded_token_id),
+                out_blinds[j], ring.size() - 1, bge))
+          throw std::runtime_error("Cannot generate surjection proof");
+        surjection.bge_proofs.push_back(std::move(bge));
+      }
+      tx.token_proofs.emplace_back(std::move(surjection));
+    }
+
+    // Balance proof over inputs + C - outputs.
+    if (with_balance_proof)
+    {
+      rct::zy_balance_proof balance{};
+      // From the outputs as built, not as mutate_before_proofs left them.
+      // 51bdf70 builder: C is not part of the balance statement.
+      const rct::key balance_in = include_emission_in_balance
+          ? rct::addKeys(pseudo_A, C)
+          : pseudo_A;
+      rct::subKeys(balance.P, balance_in, sum_out);
+      if (!crypto::generate_linear_composition_proof(proof_message, balance.P, mask_delta, secret_x, balance.lcp))
+        throw std::runtime_error("Cannot generate balance proof");
+      tx.token_proofs.emplace_back(balance);
+    }
+
+    {
+      rct::token_operation_proof proof{};
+      proof.flags = 1;
+      if (!crypto::generate_linear_composition_proof(rct::hash2rct(prefix), C_blinding, g, x, proof.composition_proof))
+        throw std::runtime_error("Cannot generate composition proof");
+      tx.token_proofs.emplace_back(proof);
+    }
+    {
+      rct::token_operation_ownership_proof proof{};
+      const auto owner_msg = rct::get_hf22_token_ownership_message(rct::hash2rct(prefix), tx.token_proofs);
+      if (!crypto::generate_schnorr_sig(owner_msg, rct::scalarmultBase(owner_secret), owner_secret, proof.sig))
+        throw std::runtime_error("Cannot generate ownership proof");
+      tx.token_proofs.emplace_back(proof);
+    }
+
+    // The input signature covers the proof message and every token proof.
+    if (input_amount > 0)
+    {
+      const rct::key sig_message = rct::get_hf22_token_sig_message(proof_message, tx.token_proofs);
+      tx.zy_sig.emplace_back(rct::genZYSig(sig_message, {e.rings[0][0].dest}, {e.rings[0][0].mask},
+          e.token_id_rings[0], spend, amount_diff, token_diff, pseudo_A, pseudo_T, 0));
+    }
+    return e;
+  }
+  // The reason rct::verTokenProofs gives for refusing `e`.
+  static std::string proof_reason(const emission& e)
+  {
+    std::string reason;
+    EXPECT_FALSE(rct::verTokenProofs(e.tx, e.rings, e.token_id_rings, reason));
+    return reason;
+  }
+  // make_emission leaves out the token range proof, which is checked right
+  // after the balance proof: being refused for that means every earlier step,
+  // the balance proof included, was accepted.
+  static bool passed_balance_step(const std::string& reason)
+  {
+    return reason.find("without an outputs range proof") != std::string::npos;
   }
   bool validate(const transaction& tx, std::string& reason)
   {
@@ -665,6 +883,75 @@ TEST_F(TokenSecurity, TokenProofSetHasOneCanonicalEncoding)
     tx.token_proofs.insert(tx.token_proofs.begin(), rct::zy_balance_proof{});
     EXPECT_NE(prevalidation_reason(tx).find("without zyphora inputs"), std::string::npos);
   }
+}
+
+TEST_F(TokenSecurity, EmissionBalanceCountsOnlyNewTokens)
+{
+  const std::vector<uint64_t> hundred = {60, 40};
+
+  for (size_t kind : {size_t{0}, size_t{1}})
+  {
+    SCOPED_TRACE(kind);
+    // Outputs equal to the declared amount.
+    EXPECT_TRUE(passed_balance_step(proof_reason(make_emission(kind, 0, 100, hundred))));
+
+    // The balance proof cannot be left out...
+    EXPECT_NE(proof_reason(make_emission(kind, 0, 100, hundred, false)).find("missing zy_balance_proof for token emission"),
+        std::string::npos);
+    // ...or be an empty one.
+    {
+      auto e = make_emission(kind, 0, 100, hundred);
+      for (auto& proof : e.tx.token_proofs)
+        if (auto* balance = std::get_if<rct::zy_balance_proof>(&proof))
+          *balance = {};
+      EXPECT_FALSE(passed_balance_step(proof_reason(e)));
+    }
+
+    // More tokens created than declared, and fewer.
+    EXPECT_NE(proof_reason(make_emission(kind, 0, 100, {60, 41})).find("zy_balance_proof verification failed"), std::string::npos);
+    EXPECT_NE(proof_reason(make_emission(kind, 0, 100, {60, 39})).find("zy_balance_proof verification failed"), std::string::npos);
+  }
+
+  // A mint that also spends a token input: the outputs must hold the input
+  // plus the declared amount.
+  EXPECT_TRUE(passed_balance_step(proof_reason(make_emission(1, 40, 100, {90, 50}))));
+
+  // A mint whose outputs only pass the spent input on creates nothing, so it
+  // must not be accepted with a non-zero declared amount.
+  EXPECT_NE(proof_reason(make_emission(1, 100, 100, hundred)).find("zy_balance_proof verification failed"), std::string::npos);
+  // Nor may the input cover part of the declared amount.
+  EXPECT_NE(proof_reason(make_emission(1, 40, 100, hundred)).find("zy_balance_proof verification failed"), std::string::npos);
+}
+
+// BACKPORT-ONLY test (not in upstream 0bc0e2cdb): documents the 51bdf70
+// behaviour directly. At 51bdf70 the token builder did NOT put the declared
+// emission commitment C into the balance statement (no `else if
+// (is_emission)` branch in cryptonote_tx_utils.cpp), and the verifier's
+// expected_P did not contain it either. So an old-style balance proof
+// (include_emission_in_balance = false) verifies exactly when
+// outs == input_amount -- the declared amount is nowhere in the equation.
+// A mint that spends 100, declares 100 new tokens and outputs only the 100
+// it spent therefore PASSES the balance step at 51bdf70, while
+// current_supply/total_minted still rise by the declared 100: supply
+// accounting is corrupted with zero new tokens created. This test PASSES on
+// 51bdf70 and MUST FAIL on any tree containing the fix (6a7f72281), where
+// old-style proofs are rejected with "zy_balance_proof statement mismatch".
+// Delete it if/when the fix is applied.
+TEST_F(TokenSecurity, EmissionBalanceAcceptsMintThatCreatesNothing_51bdf70)
+{
+  const std::vector<uint64_t> hundred = {60, 40};
+
+  // Spend 100, declare 100, output 100: creates nothing, passes balance.
+  EXPECT_TRUE(passed_balance_step(proof_reason(make_emission(1, 100, 100, hundred, true, {}, false))));
+
+  // The hole needs input == outputs == declared: if the input only covers
+  // part of the declared amount, the old-style balance proof fails too.
+  EXPECT_FALSE(passed_balance_step(proof_reason(make_emission(1, 40, 100, hundred, true, {}, false))));
+
+  // Control: the same tx with a new-style proof (C in the balance
+  // statement) is refused at 51bdf70, because the 51bdf70 verifier never
+  // adds C to its expected P.
+  EXPECT_FALSE(passed_balance_step(proof_reason(make_emission(1, 100, 100, hundred))));
 }
 
 TEST_F(TokenSecurity, PoppingABlockAlsoRewindsItsTokenState)
