@@ -2,7 +2,8 @@
 """Beldex Level-2 private-regtest PoC harness (audit commit 51bdf70).
 
 What this does, entirely on a throwaway private chain in the CI runner:
-  1. Starts beldexd with --regtest --offline --fixed-difficulty=1 and the
+  1. Starts beldexd with --offline --fixed-difficulty=1 (no --regtest:
+     that would make core::init ignore the override, see main()) and the
      integration-test hardfork override activating HF22 at height 11
      (the stock --regtest schedule replays mainnet forks and stops at HF21,
      so privacy tokens would never activate without the override; the
@@ -63,10 +64,40 @@ def plain(base, path, params=None, timeout=30):
         return json.loads(r.read())
 
 
+def dump_diagnostics(what):
+    """Print daemon/wallet stdout + log tails so a startup failure is
+    diagnosable from the harness log alone (daemon errors after log init
+    go only to the log file, never to stdout)."""
+    print(f"=== diagnostics after {what} failure ===", flush=True)
+    seen = set()
+    candidates = [WORK + "/beldexd.stdout", WORK + "/beldexd.log",
+                  WORK + "/wallet.stdout", WORK + "/wallet.log"]
+    for root, _dirs, files in os.walk(WORK):
+        for f in files:
+            if f.endswith(".log"):
+                candidates.append(os.path.join(root, f))
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            with open(path, "rb") as fh:
+                lines = fh.read().decode(errors="replace").splitlines()
+        except OSError as e:
+            print(f"--- {path}: unreadable ({e})", flush=True)
+            continue
+        print(f"--- {path} (last {min(len(lines), 100)} of "
+              f"{len(lines)} lines) ---", flush=True)
+        for line in lines[-100:]:
+            print(line, flush=True)
+    print("=== end diagnostics ===", flush=True)
+
+
 def wait_rpc(base, method, proc, what, timeout=180):
     end = time.time() + timeout
     while time.time() < end:
         if proc.poll() is not None:
+            dump_diagnostics(what)
             raise RuntimeError(f"{what} exited early rc={proc.returncode}")
         try:
             return rpc(base, method, timeout=5)
@@ -105,7 +136,9 @@ def token_balance(token_id):
 
 def start_wallet():
     proc = subprocess.Popen([
-        WALLET, "--regtest", "--disable-rpc-login",
+        WALLET, "--regtest", "--disable-rpc-login", "--non-interactive",
+        "--password", "", "--disable-rpc-long-poll",
+        "--rpc-ssl=disabled", "--daemon-ssl=disabled",
         "--wallet-dir", WORK + "/wallets",
         "--rpc-bind-ip", "127.0.0.1", "--rpc-bind-port", "18082",
         "--daemon-address", DAEMON_RPC, "--trusted-daemon",
@@ -129,25 +162,39 @@ def stop_wallet(proc):
 def main():
     os.makedirs(WORK + "/daemon", exist_ok=True)
     os.makedirs(WORK + "/wallets", exist_ok=True)
-    # Integration hooks open <pipe>_stdin as a FIFO; hold a writer open.
-    fifo = WORK + "/pipe_stdin"
-    if not os.path.exists(fifo):
-        os.mkfifo(fifo)
-    fifo_fd = os.open(fifo, os.O_RDWR)
+    # Integration hooks open <pipe>_stdin (read) and <pipe>_stdout
+    # (write, lazily in write_buffered_stdout) as FIFOs; create both and
+    # hold RDWR fds so neither open blocks nor fails with ENOENT.
+    fifo_fds = []
+    for suffix in ("_stdin", "_stdout"):
+        fifo = WORK + "/pipe" + suffix
+        if not os.path.exists(fifo):
+            os.mkfifo(fifo)
+        fifo_fds.append(os.open(fifo, os.O_RDWR))
 
-    daemon = subprocess.Popen([
-        BELDEXD, "--regtest", "--offline", "--fixed-difficulty=1",
+    # NOTE: no --regtest here. With --regtest, core::init passes
+    # regtest_test_options (mainnet fork replay, stops at HF21) to
+    # Blockchain::init and the integration hardfork override is ignored
+    # (cryptonote_core.cpp:834 `regtest ? &regtest_test_options :
+    # test_options`). The override alone sets FAKECHAIN
+    # (cryptonote_core.cpp:608-611), which is what activates HF22.
+    daemon_args = [
+        BELDEXD, "--offline", "--fixed-difficulty=1",
         "--dev-allow-local-ips", "--non-interactive",
         "--integration-test-hardforks-override",
         "1:0,7:1,8:2,11:3,12:4,15:5,17:6,18:7,19:8,20:9,21:10,22:11",
         "--integration-test-pipe-name", WORK + "/pipe",
         "--data-dir", WORK + "/daemon",
-        "--log-file", WORK + "/beldexd.log", "--log-level", "1",
+        "--log-file", WORK + "/beldexd.log", "--log-level", "2",
         "--p2p-bind-ip", "127.0.0.1", "--p2p-bind-port", "18080",
         "--rpc-admin", "127.0.0.1:18081",
         "--quorumnet-port", "18083",
-    ], stdout=open(WORK + "/beldexd.stdout", "wb"),
-       stderr=subprocess.STDOUT)
+    ]
+    print("starting beldexd:", " ".join(daemon_args), flush=True)
+    daemon = subprocess.Popen(
+        daemon_args,
+        stdout=open(WORK + "/beldexd.stdout", "wb"),
+        stderr=subprocess.STDOUT)
     wallet = None
     try:
         info = wait_rpc(DAEMON_RPC, "get_info", daemon, "beldexd")
@@ -269,7 +316,8 @@ def main():
                     proc.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-        os.close(fifo_fd)
+        for fd in fifo_fds:
+            os.close(fd)
 
 
 if __name__ == "__main__":
