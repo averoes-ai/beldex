@@ -117,3 +117,22 @@ pun (override hanya berlaku bila argumen integration-test diberikan).
 Free-only; hanya regtest privat sendiri di runner. Dilarang mainnet dan
 public testnet; tanpa BDX asli; wallet sekali pakai di runner, bukan
 wallet/seed siapa pun. Belum ada submit ke HackenProof.
+
+## BLOCKER mining HF12 (run 48964911087, 12 Des 2026)
+
+Mining macet di height 5 (titik aktivasi HF12 di override kita).
+Penyebabnya di tree 51bdf70, bukan harness: pasangan kunci hardcoded
+security signature di `src/cryptonote_core/blockchain.cpp` tidak cocok.
+`skey_string` (baris 1799) menurunkan pubkey
+`ac288ec15ba75ba740e998ffee812cc6544fd56a13687b70e6e4b841345e69f0`,
+tetapi penandatanganan template (baris 1802) dan validasi
+`add_new_block` (baris 5524) sama-sama memakai pkey
+`96069fc5b64e6d1b017f533f8189b8f198dfef5bf436b7b34877fef27c434b1b`.
+Akibatnya setiap blok non-POS di hf>=12 gagal cek security signature
+dan ditolak diam-diam; miner berputar selamanya di height 5. Tidak ada
+RPC `generateblocks` di tree ini, dan blok POS butuh quorum master
+node, jadi tidak ada jalur harness-saja melewati HF12. Perbaikan yang
+diusulkan (fork-only, butuh persetujuan eksplisit karena menyentuh
+baris validasi): samakan `pkey_string` di kedua tempat ke pubkey
+turunan skey yang sudah ada, sehingga signature tetap wajib dan
+terverifikasi seperti maksud aslinya.

@@ -116,14 +116,47 @@ def height():
 
 
 def mine(n, address):
+    # threads_count=1 mirrors tests/network_tests daemons.py mine_blocks.
+    # NOTE (run 48964911087): mining stalls at height 5, the HF12
+    # activation height in our override. Root cause is in the tree, not
+    # the harness: the hardcoded security-signature keypair in
+    # blockchain.cpp does not match (skey 8616b3fb... at line 1799
+    # derives pubkey ac288ec1..., but template signing and add_new_block
+    # validation both use pkey 96069fc5...), so every non-POS block at
+    # hf>=12 fails the security-signature check in add_new_block and is
+    # silently rejected; the miner loops forever on height 5. There is
+    # no generateblocks RPC in this tree and POS blocks need a master
+    # node quorum, so no harness-only path past HF12 exists. Progress +
+    # stall detection below make that failure fast and diagnosable from
+    # the harness log (dump_diagnostics prints the daemon log tail).
     target = height() + n
     plain(DAEMON_RPC, "/start_mining",
-          {"miner_address": address, "threads_count": 2,
+          {"miner_address": address, "threads_count": 1,
            "num_blocks": n, "slow_mining": True})
-    end = time.time() + 1800
+    end = time.time() + 900
+    last_height = height()
+    last_progress = time.time()
+    last_report = 0
+    print(f"mining {n} blocks from height {last_height} "
+          f"to {target}", flush=True)
     while height() < target:
-        if time.time() > end:
-            raise RuntimeError(f"mining {n} blocks timed out at {height()}")
+        now = time.time()
+        h = height()
+        if h != last_height:
+            print(f"mining progress: height {h}/{target}", flush=True)
+            last_height = h
+            last_progress = now
+        elif now - last_report >= 30:
+            print(f"mining waiting: height {h}/{target}, "
+                  f"{int(now - last_progress)}s since last block",
+                  flush=True)
+            last_report = now
+        if now - last_progress > 240:
+            raise RuntimeError(
+                f"mining {n} blocks stalled at height {h} "
+                f"(no new block for {int(now - last_progress)}s)")
+        if now > end:
+            raise RuntimeError(f"mining {n} blocks timed out at {h}")
         time.sleep(2)
     plain(DAEMON_RPC, "/stop_mining")
     print(f"height={height()}", flush=True)
@@ -327,6 +360,13 @@ def main():
               "200. Supply accounting inflated with zero new tokens.",
               flush=True)
         return 0
+    except BaseException:
+        # dump_diagnostics was previously only called from wait_rpc on
+        # early process exit, so failures later in the harness (e.g.
+        # the mining stall in run 48964911087) produced no daemon log
+        # in the run output at all. Dump on any failure.
+        dump_diagnostics("harness")
+        raise
     finally:
         for proc in (wallet, daemon):
             if proc and proc.poll() is None:
