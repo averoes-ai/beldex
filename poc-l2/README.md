@@ -9,14 +9,19 @@ di level verifier; Level 2 membuktikannya end-to-end di rantai privat.
 
 Di runner GitHub Actions, rantai privat sendiri:
 
-1. `beldexd --regtest --offline --fixed-difficulty=1` +
-   `--integration-test-hardforks-override 1:0,...,22:11` (build dengan
+1. `beldexd --offline --fixed-difficulty=1` (tanpa `--regtest`: dengan
+   `--regtest`, `core::init` mengabaikan override) +
+   `--integration-test-hardforks-override 1:1,...,22:12` (build dengan
    `-DBUILD_INTEGRATION=ON`). Tanpa override, jadwal regtest memutar ulang
    hardfork mainnet yang berhenti di HF21
    (`src/cryptonote_core/cryptonote_core.cpp:795-801`,
    `src/cryptonote_basic/hardfork.cpp:37-50`), jadi privacy token (HF22)
    tidak pernah aktif. Testnet memang punya HF22 di tinggi 4.242.200
    (`hardfork.cpp:65`) — tidak dipakai, itu jaringan publik.
+   Fork pertama di tinggi 1 (bukan 0), meniru tabel mainnet/testnet:
+   blok genesis selalu versi 1.0, dan `basic_block_checks` menolaknya
+   bila hf1 sudah aktif di tinggi 0 (minor 0 < 1, "invalid version 1.0;
+   current: 1.1" — kegagalan run 48954170895).
 2. Wallet sekali pakai (`beldex-wallet-rpc --regtest`), mining ke wallet
    itu sampai cukup untuk collateral registrasi 10.000 BDX + fee
    (`src/beldex_economy.h:154,191-195`; fakechain memakai angka mainnet).

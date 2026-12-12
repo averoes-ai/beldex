@@ -4,10 +4,15 @@
 What this does, entirely on a throwaway private chain in the CI runner:
   1. Starts beldexd with --offline --fixed-difficulty=1 (no --regtest:
      that would make core::init ignore the override, see main()) and the
-     integration-test hardfork override activating HF22 at height 11
+     integration-test hardfork override activating HF22 at height 12
      (the stock --regtest schedule replays mainnet forks and stops at HF21,
      so privacy tokens would never activate without the override; the
-     daemon must be built with -DBUILD_INTEGRATION=ON).
+     daemon must be built with -DBUILD_INTEGRATION=ON). The first fork is
+     at height 1, mirroring the mainnet/testnet tables (hf1 at height 1,
+     hardfork.cpp): the genesis block is always version 1.0
+     (generate_genesis_block), and basic_block_checks rejects it when a
+     fork is already active at height 0 (minor 0 < required 1, "invalid
+     version 1.0; current: 1.1").
   2. Creates a throwaway wallet (beldex-wallet-rpc --regtest), mines to it
      until it can cover registration collateral (10,000 BDX) + fees.
   3. Registers a token (initial supply 100, max 1000, 0 decimals), mines a
@@ -178,11 +183,15 @@ def main():
     # (cryptonote_core.cpp:834 `regtest ? &regtest_test_options :
     # test_options`). The override alone sets FAKECHAIN
     # (cryptonote_core.cpp:608-611), which is what activates HF22.
+    # Heights start at 1, not 0: genesis is always version 1.0 and
+    # basic_block_checks rejects it if hf1 is already active at
+    # height 0 (minor 0 < 1); mainnet/testnet put hf1 at height 1
+    # for the same reason (hardfork.cpp fork tables).
     daemon_args = [
         BELDEXD, "--offline", "--fixed-difficulty=1",
         "--dev-allow-local-ips", "--non-interactive",
         "--integration-test-hardforks-override",
-        "1:0,7:1,8:2,11:3,12:4,15:5,17:6,18:7,19:8,20:9,21:10,22:11",
+        "1:1,7:2,8:3,11:4,12:5,15:6,17:7,18:8,19:9,20:10,21:11,22:12",
         "--integration-test-pipe-name", WORK + "/pipe",
         "--data-dir", WORK + "/daemon",
         "--log-file", WORK + "/beldexd.log", "--log-level", "2",
