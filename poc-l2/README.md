@@ -1,9 +1,9 @@
 # Beldex PoC Level 2 — private regtest end-to-end (51bdf70)
 
-Status: **harness siap, langkah rentan terhalang wallet bawaan** (bukan
-konsensus). Level 1 (unit test) sudah membuktikan lubangnya; dokumen ini
-mencatat persis kenapa Level 2 tidak bisa dibuktikan hanya dengan wallet
-stok, dan apa yang harness ini tetap buktikan.
+Status: **builder tx kustom sudah dibangun; Level 2 terbukti hanya bila
+run GitHub Actions hijau dengan bukti supply naik** (penanda
+`POC_L2_PROVEN` di log). Level 1 (unit test) sudah membuktikan lubangnya
+di level verifier; Level 2 membuktikannya end-to-end di rantai privat.
 
 ## Yang dibuktikan harness (`run_poc_l2.py`)
 
@@ -24,13 +24,20 @@ Di runner GitHub Actions, rantai privat sendiri:
    `register_privacy_token`, konfirmasi, baca `get_token_info`
    (`current_supply`, `total_minted`) + saldo token wallet.
 4. Kontrol: mint normal 100 via RPC `mint_token` → supply 100 → 200
-   dengan output baru yang nyata.
+   dengan output baru yang nyata, saldo token wallet 200.
+5. Langkah rentan: builder kustom (`beldex-poc-mint-with-input`)
+   membangun mint yang ikut membelanjakan input ZY 100, declared 100,
+   outputs 60+40, relay ke daemon privat, tambang konfirmasi.
+   Bukti yang dituntut harness: `current_supply`/`total_minted`
+   200 → 300 sementara saldo token wallet tetap 200. Asersi gagal atau
+   builder error = harness gagal eksplisit (exit non-nol), bukan hijau
+   palsu.
 
-## Blocker: wallet stok tidak bisa membentuk tx rentan
+## Kenapa perlu builder kustom
 
 Tx rentan adalah mint yang ikut membelanjakan input ZY 100 dengan
-declared 100 dan outputs total 100. Di `create_transactions_2()`
-(`src/wallet/wallet2.cpp`, commit 51bdf70):
+declared 100 dan outputs total 100. Wallet stok tidak bisa membentuknya.
+Di `create_transactions_2()` (`src/wallet/wallet2.cpp`, commit 51bdf70):
 
 - baris 13164: untuk mint, `token_needed_money` tidak pernah diisi
   ("minted token outputs do not require wallet token inputs");
@@ -43,19 +50,34 @@ declared 100 dan outputs total 100. Di `create_transactions_2()`
 Permukaan perintahnya juga tidak memberi jalan: CLI
 `mint_token [index=...] [<priority>] <token_id> <amount>`
 (`src/simplewallet/simplewallet.cpp:489,8289`) dan RPC `mint_token`
-(`src/wallet/wallet_rpc_server_commands_defs.h:2757`) hanya menerima
-token_id + amount; `account_index`/`subaddr_indices` hanya memilih output
-BDX pembayar fee. Register sama: `register_privacy_token <json_filename>`
-(CLI) / `register_privacy_token` (RPC), tanpa input token.
+hanya menerima token_id + amount.
 
-Sesuai batasan tugas, kode wallet/konsensus TIDAK diubah untuk memaksa
-tx ini. Harness berhenti dengan exit 2 dan pesan BLOCKER setelah kontrol
-lolos, supaya hasil run tidak pernah terbaca sebagai "Level 2 terbukti".
+## Cara builder bekerja
 
-## Jalan keluar yang tersisa (keputusan terpisah)
+- `mint_with_input_builder.cpp` — program kecil: buka wallet regtest
+  sekali pakai (FAKECHAIN), refresh, bangun TDO mint persis seperti RPC
+  stok, panggil builder, relay via `wallet2::commit_tx`, cetak hash.
+- `wallet2_mint_with_input.cpp` — definisi
+  `wallet2::create_token_mint_with_input_tx_poc` (dideklarasikan di
+  `src/wallet/wallet2.h`). File ini hanya dikompilasi ke executable PoC
+  (`poc-l2/CMakeLists.txt`), TIDAK masuk library wallet, jadi binary
+  stok tidak mengandung kode ini. Isinya: pilih satu transfer ZY tepat
+  sebesar declared + input BDX untuk fee/burn, ambil decoy via
+  `wallet2::get_outs`, siapkan `tx_source_entry` persis seperti
+  `transfer_selected_rct`, destinasi ZY 60/40 + change BDX, lalu
+  `cryptonote::construct_tx_and_get_tx_key` dengan
+  `txtype::mint_token`. Semua proof (surjection, balance gaya 51bdf70
+  `P = sum(pseudo-in) - sum(out)` tanpa komitmen emisi C, range proof
+  bulletproofs+, composition + ownership proof, ZY_sig, sisi fee native
+  genRctSimple) dibuat oleh `construct_tx` tree ini sendiri.
+- Satu-satunya perubahan di luar `poc-l2/`: deklarasi method di
+  `src/wallet/wallet2.h` dan satu baris `add_subdirectory(poc-l2)` di
+  `CMakeLists.txt` akar (build saja). Kode validasi/konsensus
+  (`verTokenProofs`, `check_tx_*`, `token_history_utils`, dsb.) tidak
+  diubah sama sekali.
 
-Builder tx kustom memakai library kripto tree ini (seperti helper
-`make_emission` di Level 1, tapi dengan output ZY + input native + fee +
-range proof nyata dari wallet privat, lalu relay ke daemon privat dan
-amati `get_token_info`). Itu pekerjaan baru yang lebih besar; bukan
-bagian harness ini.
+## Batasan
+
+Free-only; hanya regtest privat sendiri di runner. Dilarang mainnet dan
+public testnet; tanpa BDX asli; wallet sekali pakai di runner, bukan
+wallet/seed siapa pun. Belum ada submit ke HackenProof.

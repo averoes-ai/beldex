@@ -1038,6 +1038,21 @@ private:
         const std::vector<uint8_t>& extra,
         uint32_t subaddr_account,
         std::set<uint32_t> subaddr_indices);
+    // PoC-only (poc-l2, private regtest): build a mint_token tx that ALSO
+    // spends one ZY input of exactly `amount`, with ZY outputs totalling
+    // `amount` (60/40 split to the primary address). The stock wallet never
+    // selects token inputs for a mint; this builder exists solely to prove
+    // the 51bdf70 consensus accounting hole end-to-end. Declared here so it
+    // can reuse wallet2 internals, but DEFINED in
+    // poc-l2/wallet2_mint_with_input.cpp and linked only into the PoC
+    // builder executable -- stock wallet binaries do not contain this code.
+    pending_tx create_token_mint_with_input_tx_poc(
+        const crypto::token_id& token_id,
+        uint64_t amount,
+        const size_t fake_outs_count,
+        uint32_t priority,
+        const std::vector<uint8_t>& extra,
+        uint32_t subaddr_account);
     std::vector<pending_tx> create_token_update_tx(
         const crypto::token_id& token_id,
         const size_t fake_outs_count,

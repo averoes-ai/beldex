@@ -882,6 +882,9 @@ endif()
 
 add_subdirectory(contrib)
 add_subdirectory(src)
+# PoC-only (private regtest, audit commit 51bdf70): custom mint-with-input
+# builder executable. Build-system change only; no consensus code touched.
+add_subdirectory(poc-l2)
 
 if(BUILD_TESTS)
   message(STATUS "Building tests")
