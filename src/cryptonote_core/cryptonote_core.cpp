@@ -566,7 +566,14 @@ namespace cryptonote
 #if defined(BELDEX_ENABLE_INTEGRATION_TEST_HOOKS)
     const std::string arg_hardforks_override = command_line::get_arg(vm, integration_test::arg_hardforks_override);
 
-    std::vector<std::pair<uint8_t, uint64_t>> integration_test_hardforks;
+    // NOTE (PoC L2, fork-only): test_options::hard_forks is
+    // std::vector<cryptonote::hard_fork>, so the parsed override must be
+    // built as hard_fork entries, not pairs -- the pair version did not
+    // compile with BUILD_INTEGRATION=ON at 51bdf70 (still unfixed at
+    // upstream HEAD 403c1c9). mnode_revision/time are unused on the
+    // fakechain override path, hence 0. Integration-test code only; no
+    // validation/consensus logic is touched.
+    std::vector<cryptonote::hard_fork> integration_test_hardforks;
     if (!arg_hardforks_override.empty())
     {
       // Expected format: <fork_version>:<fork_height>, ...
@@ -580,7 +587,7 @@ namespace cryptonote
 
         int hf_height = atoi(ptr);
         while(ptr[0] && ptr[0] != ',') ptr++;
-        integration_test_hardforks.push_back(std::make_pair(static_cast<uint8_t>(hf_version), static_cast<uint64_t>(hf_height)));
+        integration_test_hardforks.push_back(cryptonote::hard_fork{static_cast<cryptonote::hf>(hf_version), 0, static_cast<uint64_t>(hf_height), 0});
 
         if (!ptr[0]) break;
         ptr++;

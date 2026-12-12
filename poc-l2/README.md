@@ -70,11 +70,42 @@ hanya menerima token_id + amount.
   `P = sum(pseudo-in) - sum(out)` tanpa komitmen emisi C, range proof
   bulletproofs+, composition + ownership proof, ZY_sig, sisi fee native
   genRctSimple) dibuat oleh `construct_tx` tree ini sendiri.
-- Satu-satunya perubahan di luar `poc-l2/`: deklarasi method di
-  `src/wallet/wallet2.h` dan satu baris `add_subdirectory(poc-l2)` di
-  `CMakeLists.txt` akar (build saja). Kode validasi/konsensus
+- Perubahan di luar `poc-l2/`: deklarasi method di
+  `src/wallet/wallet2.h`, satu baris `add_subdirectory(poc-l2)` di
+  `CMakeLists.txt` akar (build saja), dan perbaikan konversi tipe
+  integration-test di `src/cryptonote_core/cryptonote_core.cpp`
+  (lihat di bawah). Kode validasi/konsensus
   (`verTokenProofs`, `check_tx_*`, `token_history_utils`, dsb.) tidak
   diubah sama sekali.
+
+## Perbaikan kompilasi integration-test (fork-only)
+
+Run L2 pertama (48936218473) gagal di langkah build dengan
+`-DBUILD_INTEGRATION=ON`:
+
+```
+src/cryptonote_core/cryptonote_core.cpp:590:63: error: could not convert
+'integration_test_hardforks' from 'vector<pair<unsigned char, long
+unsigned int>>' to 'vector<cryptonote::hard_fork>'
+```
+
+Penyebab: blok `#if BELDEX_ENABLE_INTEGRATION_TEST_HOOKS` di
+`core::init()` membangun `vector<pair<uint8_t, uint64_t>>`, padahal
+`cryptonote::test_options::hard_forks` adalah
+`vector<cryptonote::hard_fork>` (`hard_fork{hf version, uint8_t
+mnode_revision, uint64_t height, time_t time}`). Kode ini tidak
+pernah terkompilasi di 51bdf70 dan masih sama persis di HEAD upstream
+403c1c9 (tidak ada commit yang menyentuh file ini sejak 51bdf70).
+
+Perbaikan (2 baris + komentar, hanya di dalam blok integration-test):
+vector-nya menjadi `vector<cryptonote::hard_fork>` dan tiap entri
+dibangun sebagai `hard_fork{hf(version), 0, height, 0}`.
+`mnode_revision`/`time` tidak dipakai di jalur override fakechain
+(`time` hanya dipakai `static_assert` tabel hardfork), jadi 0 aman.
+Ini murni konversi tipe agar opsi `--integration-test-hardforks-override`
+bisa dipakai mengaktifkan HF22 di chain privat; BUKAN perubahan
+validasi/konsensus dan tidak mengubah aturan hardfork jaringan mana
+pun (override hanya berlaku bila argumen integration-test diberikan).
 
 ## Batasan
 
