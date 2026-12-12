@@ -1,0 +1,102 @@
+# Beldex PoC Level 2 — private regtest end-to-end (51bdf70)
+#
+# HOW TO ADD (do NOT push via git: the token used here has no `workflow`
+# scope, so pushing .github/workflows/* fails):
+#   1. Open https://github.com/averoes-ai/beldex in a browser.
+#   2. Switch to branch `poc-l2-51bdf70`.
+#   3. Add file -> Create new file -> path `.github/workflows/beldex-poc-l2.yml`
+#      -> paste this file -> Commit directly to poc-l2-51bdf70.
+#      (If the file already exists from the earlier harness-only version,
+#      edit it and replace the whole contents with this file.)
+#   4. The push itself triggers this workflow (see `on.push` below), or run
+#      it manually: Actions tab -> "Beldex PoC L2 - private regtest" ->
+#      Run workflow -> branch poc-l2-51bdf70.
+#
+# WHAT IT DOES
+#   Builds beldexd + beldex-wallet-rpc + beldex-poc-mint-with-input from
+#   audit commit 51bdf70 (branch poc-l2-51bdf70) with
+#   -DBUILD_INTEGRATION=ON (needed for the
+#   --integration-test-hardforks-override flag that activates HF22 on a
+#   private chain; stock --regtest stops at HF21). Then runs
+#   poc-l2/run_poc_l2.py: private offline regtest, throwaway wallet,
+#   register token (supply 100), control mint (-> 200), then the custom
+#   builder's mint-with-ZY-input (declared 100, outputs 60+40).
+#
+# EXPECTED RESULT — Level 2 proven only if ALL of these hold:
+#   - harness exits 0 and prints POC_L2_PROVEN;
+#   - get_token_info current_supply/total_minted go 200 -> 300;
+#   - wallet token balance stays 200 (zero new spendable tokens).
+#   Any other outcome (builder error, supply unchanged, balance changed)
+#   fails the run explicitly. A green run without POC_L2_PROVEN in the
+#   log does NOT count.
+#
+# COST: public repo -> GitHub Actions is free. Runner 4 CPU / 16 GB RAM;
+# no local RAM is touched. No mainnet/public testnet, no real BDX.
+name: Beldex PoC L2 - private regtest (51bdf70)
+
+on:
+  push:
+    branches: [poc-l2-51bdf70]
+  workflow_dispatch:
+
+jobs:
+  poc-l2-regtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Check out PoC L2 branch (with submodules)
+        uses: actions/checkout@v4
+        with:
+          ref: poc-l2-51bdf70
+          submodules: recursive
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          df -h
+
+      - name: Install build dependencies (same set as Level 1 workflow)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libboost-all-dev libzmq3-dev libsodium-dev libunwind8-dev liblzma-dev libreadline-dev libpgm-dev libsqlite3-dev libcurl4-openssl-dev libhidapi-dev libusb-1.0-0-dev libprotobuf-dev protobuf-compiler
+
+      - name: Configure (Release, integration hooks on, tests off)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_INTEGRATION=ON -DBUILD_TESTS=OFF -DBUILD_DOCUMENTATION=OFF
+
+      - name: Build beldexd + beldex-wallet-rpc + PoC builder only
+        run: cmake --build build --target daemon wallet_rpc_server poc_mint_with_input -j2
+
+      - name: Locate binaries
+        run: |
+          BELDEXD=$(find build -name beldexd -type f -executable | head -1)
+          WALLET=$(find build -name beldex-wallet-rpc -type f -executable | head -1)
+          BUILDER=$(find build -name beldex-poc-mint-with-input -type f -executable | head -1)
+          echo "BELDEXD=$PWD/$BELDEXD" >> "$GITHUB_ENV"
+          echo "BELDEX_WALLET_RPC=$PWD/$WALLET" >> "$GITHUB_ENV"
+          echo "POC_BUILDER=$PWD/$BUILDER" >> "$GITHUB_ENV"
+          ls -la "$BELDEXD" "$WALLET" "$BUILDER"
+
+      - name: Run private-regtest harness (register + control mint + vulnerable mint)
+        id: harness
+        run: |
+          set +e
+          POC_WORK=/tmp/beldex-poc-l2 python3 poc-l2/run_poc_l2.py 2>&1 | tee /tmp/beldex-poc-l2-harness.log
+          echo "rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Show daemon/wallet log tails on failure
+        if: steps.harness.outputs.rc != '0'
+        run: |
+          tail -50 /tmp/beldex-poc-l2/beldexd.stdout /tmp/beldex-poc-l2/wallet.stdout 2>/dev/null || true
+
+      - name: Verdict (green only with POC_L2_PROVEN supply evidence)
+        run: |
+          if [ "${{ steps.harness.outputs.rc }}" != "0" ]; then
+            echo "Harness failed (rc=${{ steps.harness.outputs.rc }}). Level 2 NOT proven."
+            exit 1
+          fi
+          grep -q "POC_L2_PROVEN" /tmp/beldex-poc-l2-harness.log || {
+            echo "Harness exited 0 but POC_L2_PROVEN marker missing. Level 2 NOT proven."
+            exit 1
+          }
+          grep -E "POC_L2_(BEFORE|AFTER|PROVEN)" /tmp/beldex-poc-l2-harness.log
+          echo "Level 2 PROVEN: supply 200 -> 300, wallet token balance stayed 200."
