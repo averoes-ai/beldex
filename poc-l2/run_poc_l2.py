@@ -140,16 +140,26 @@ def token_balance(token_id):
 
 
 def start_wallet():
-    proc = subprocess.Popen([
+    # NOTE: no --rpc-ssl here: that option does not exist in this tree
+    # (src/rpc/common/rpc_args.cpp defines only rpc-bind-ip; wallet RPC
+    # is plain HTTP on 127.0.0.1 by default). --daemon-ssl is likewise
+    # omitted: deprecated no-op unless "enabled" (wallet2.cpp:450), and
+    # --daemon-address is already http://. Both flags came from aligning
+    # to tests/network_tests and broke startup in run 48959487883
+    # ("unrecognised option '--rpc-ssl=disabled'"). Every flag below was
+    # checked against its arg_descriptor in this tree.
+    args = [
         WALLET, "--regtest", "--disable-rpc-login", "--non-interactive",
         "--password", "", "--disable-rpc-long-poll",
-        "--rpc-ssl=disabled", "--daemon-ssl=disabled",
         "--wallet-dir", WORK + "/wallets",
         "--rpc-bind-ip", "127.0.0.1", "--rpc-bind-port", "18082",
         "--daemon-address", DAEMON_RPC, "--trusted-daemon",
         "--log-file", WORK + "/wallet.log",
-    ], stdout=open(WORK + "/wallet.stdout", "ab"),
-       stderr=subprocess.STDOUT)
+    ]
+    print("starting wallet-rpc:", " ".join(args), flush=True)
+    proc = subprocess.Popen(
+        args, stdout=open(WORK + "/wallet.stdout", "ab"),
+        stderr=subprocess.STDOUT)
     wait_rpc(WALLET_RPC, "get_version", proc, "wallet-rpc")
     return proc
 
