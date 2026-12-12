@@ -81,7 +81,7 @@ int main(int argc, char** argv)
 
     auto ptx = wallet.create_token_mint_with_input_tx_poc(
         token_id, amount, cryptonote::TX_OUTPUT_DECOYS,
-        tools::wallet2::tx_priority_unimportant, extra,
+        tools::tx_priority_unimportant, extra,
         /*subaddr_account=*/0);
 
     const std::string tx_hash =
